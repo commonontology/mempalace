@@ -23,6 +23,9 @@ import urllib.parse
 from pathlib import Path
 from typing import Optional
 
+from .security.external_send_audit import audit_external_send, audit_policy_denial
+from .security.profile_loader import ProfileValidationError, load_profile_store
+
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Common English words that could be confused with names
@@ -327,15 +330,26 @@ class EntityRegistry:
         # instead of a half-written file or an empty file from the truncate.
         payload = json.dumps(self._data, indent=2)
         tmp_path = self._path.with_name(self._path.name + ".tmp")
-        with open(tmp_path, "w", encoding="utf-8") as f:
-            f.write(payload)
-            f.flush()
-            os.fsync(f.fileno())
         try:
-            tmp_path.chmod(0o600)
-        except (OSError, NotImplementedError):
-            pass
-        os.replace(tmp_path, self._path)
+            with open(tmp_path, "w", encoding="utf-8") as f:
+                f.write(payload)
+                f.flush()
+                os.fsync(f.fileno())
+            try:
+                tmp_path.chmod(0o600)
+            except (OSError, NotImplementedError):
+                pass
+            os.replace(tmp_path, self._path)
+        except BaseException:
+            # Disk full, perms flip, broken FUSE mount, IO error, KeyboardInterrupt
+            # mid-write — unlink the .tmp sidecar so it does not litter the palace
+            # directory or confuse diagnostics. The previous registry is intact
+            # because os.replace is atomic on POSIX/NTFS.
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
         # On ext4 (and similar) the rename's durability across power loss
         # requires an additional fsync on the parent directory. Without it,
         # the kernel can ack the rename and a crash reverts to the state
@@ -572,9 +586,62 @@ class EntityRegistry:
                 "note": "network lookup disabled — pass allow_network=True to query Wikipedia",
             }
 
+        try:
+            resolved = load_profile_store().resolve()
+        except ProfileValidationError as exc:
+            audit_policy_denial(
+                client_id="unknown",
+                profile="unresolved",
+                tool="wikipedia_lookup",
+                required_capability="network_lookup",
+                reason=f"profile validation failed: {exc}",
+            )
+            return {
+                "inferred_type": "unknown",
+                "confidence": 0.0,
+                "wiki_summary": None,
+                "wiki_title": None,
+                "word": word,
+                "confirmed": False,
+                "error": "capability_denied",
+                "required_capability": "network_lookup",
+                "note": "network lookup denied by capability profile",
+            }
+        if not resolved.allows("network_lookup"):
+            audit_policy_denial(
+                client_id=resolved.client_id,
+                profile=resolved.profile_name,
+                tool="wikipedia_lookup",
+                required_capability="network_lookup",
+                reason="profile does not grant network_lookup",
+            )
+            return {
+                "inferred_type": "unknown",
+                "confidence": 0.0,
+                "wiki_summary": None,
+                "wiki_title": None,
+                "word": word,
+                "confirmed": False,
+                "error": "capability_denied",
+                "required_capability": "network_lookup",
+                "profile": resolved.profile_name,
+                "note": "network lookup denied by capability profile",
+            }
+
         # Network path — ensure wiki_cache key exists before writing
         cache = self._data.setdefault("wiki_cache", {})
         result = _wikipedia_lookup(word)
+        audit_external_send(
+            client_id=resolved.client_id,
+            profile=resolved.profile_name,
+            operation="wikipedia_lookup",
+            destination_kind="network_lookup",
+            destination_host="en.wikipedia.org",
+            provider="wikipedia",
+            consent_source="allow_network",
+            payload=word,
+            result="sent",
+        )
         result.setdefault("word", word)
         result.setdefault("confirmed", auto_confirm)
 

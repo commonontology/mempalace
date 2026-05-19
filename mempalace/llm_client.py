@@ -31,6 +31,10 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlparse
 from urllib.request import Request, urlopen
 
+from .security.external_send_audit import audit_external_send, host_from_url
+from .security.policy_check import check_capability
+from .security.profile_loader import ProfileValidationError, load_profile_store
+
 
 # ── External-service heuristic (issue #24 — privacy warning support) ─────
 # Used by ``LLMProvider.is_external_service`` to decide whether the
@@ -139,8 +143,23 @@ class LLMProvider:
         # uses this to gate the consent prompt — stray env-resolved keys
         # require explicit user confirmation.
         self.api_key_source = api_key_source
+        self.external_send_consent_source: Optional[str] = None
 
-    def classify(self, system: str, user: str, json_mode: bool = True) -> LLMResponse:
+    def classify(
+        self,
+        system: str,
+        user: str,
+        json_mode: bool = True,
+        think: Optional[bool] = None,
+    ) -> LLMResponse:
+        """Classify a (system, user) pair into a structured response.
+
+        ``think`` controls reasoning emission for thinking-capable models
+        (currently honored by ``OllamaProvider`` for Qwen 3 / DeepSeek-R1
+        style toggles). Other providers ignore it. Pass ``False`` to
+        disable reasoning when the caller wants a fast classification
+        without ``<think>`` overhead.
+        """
         raise NotImplementedError
 
     def check_available(self) -> tuple[bool, str]:
@@ -160,6 +179,64 @@ class LLMProvider:
         (Ollama / OpenAI-compat / Anthropic).
         """
         return not _endpoint_is_local(self.endpoint)
+
+    def _audit_external_send(self, *, operation: str, payload: dict, result: str, error: str = ""):
+        if not self.is_external_service:
+            return
+        client_id = os.environ.get("MEMPALACE_CLIENT_ID") or "unknown"
+        profile = "unknown"
+        try:
+            resolved = load_profile_store().resolve(client_id=None)
+            client_id = resolved.client_id
+            profile = resolved.profile_name
+        except ProfileValidationError:
+            profile = "unresolved"
+        except Exception:
+            profile = "unknown"
+        audit_external_send(
+            client_id=client_id,
+            profile=profile,
+            operation=operation,
+            destination_kind="external_llm",
+            destination_host=host_from_url(self.endpoint),
+            provider=self.name,
+            consent_source=self.external_send_consent_source,
+            payload=payload,
+            result=result,
+            error=error or None,
+        )
+
+    def _external_consent_source(self) -> Optional[str]:
+        if self.external_send_consent_source:
+            return self.external_send_consent_source
+        if self.api_key_source == "flag":
+            return "explicit_api_key"
+        if self.endpoint:
+            return "explicit_endpoint"
+        return None
+
+    def _require_external_send_allowed(self, *, operation: str, payload: dict) -> None:
+        if not self.is_external_service:
+            return
+        consent_source = self._external_consent_source()
+        if consent_source is None:
+            self._audit_external_send(
+                operation=operation,
+                payload=payload,
+                result="denied",
+                error="external LLM requires explicit consent",
+            )
+            raise LLMError("External LLM denied: explicit consent is required")
+        self.external_send_consent_source = consent_source
+        decision = check_capability("external_llm", operation=operation)
+        if not decision.allowed:
+            self._audit_external_send(
+                operation=operation,
+                payload=payload,
+                result="denied",
+                error=decision.reason,
+            )
+            raise LLMError(f"External LLM denied by capability profile: {decision.reason}")
 
 
 def _http_post_json(url: str, body: dict, headers: dict, timeout: int) -> dict:
@@ -221,7 +298,13 @@ class OllamaProvider(LLMProvider):
             )
         return True, "ok"
 
-    def classify(self, system: str, user: str, json_mode: bool = True) -> LLMResponse:
+    def classify(
+        self,
+        system: str,
+        user: str,
+        json_mode: bool = True,
+        think: Optional[bool] = None,
+    ) -> LLMResponse:
         body: dict = {
             "model": self.model,
             "messages": [
@@ -233,7 +316,26 @@ class OllamaProvider(LLMProvider):
         }
         if json_mode:
             body["format"] = "json"
-        data = _http_post_json(f"{self.endpoint}/api/chat", body, headers={}, timeout=self.timeout)
+        if think is not None:
+            # Ollama 0.7+ supports `think` for thinking-capable models (Qwen 3
+            # family, DeepSeek-R1). Pure-instruct models ignore it. We forward
+            # only when the caller explicitly opts in/out so the wire format
+            # stays minimal for the common case.
+            body["think"] = think
+        self._require_external_send_allowed(operation="llm_classify", payload=body)
+        try:
+            data = _http_post_json(
+                f"{self.endpoint}/api/chat", body, headers={}, timeout=self.timeout
+            )
+        except LLMError as exc:
+            self._audit_external_send(
+                operation="llm_classify",
+                payload=body,
+                result="error",
+                error=str(exc),
+            )
+            raise
+        self._audit_external_send(operation="llm_classify", payload=body, result="sent")
         text = (data.get("message") or {}).get("content", "")
         if not text:
             raise LLMError(f"Empty response from Ollama (model={self.model})")
@@ -300,7 +402,13 @@ class OpenAICompatProvider(LLMProvider):
             return False, f"Cannot reach {self.endpoint}: {e}"
         return True, "ok"
 
-    def classify(self, system: str, user: str, json_mode: bool = True) -> LLMResponse:
+    def classify(
+        self,
+        system: str,
+        user: str,
+        json_mode: bool = True,
+        think: Optional[bool] = None,  # noqa: ARG002 — accepted for interface compat; OpenAI-compat has no thinking toggle
+    ) -> LLMResponse:
         body: dict = {
             "model": self.model,
             "messages": [
@@ -314,7 +422,18 @@ class OpenAICompatProvider(LLMProvider):
         headers = {}
         if self.api_key:
             headers["Authorization"] = f"Bearer {self.api_key}"
-        data = _http_post_json(self._resolve_url(), body, headers=headers, timeout=self.timeout)
+        self._require_external_send_allowed(operation="llm_classify", payload=body)
+        try:
+            data = _http_post_json(self._resolve_url(), body, headers=headers, timeout=self.timeout)
+        except LLMError as exc:
+            self._audit_external_send(
+                operation="llm_classify",
+                payload=body,
+                result="error",
+                error=str(exc),
+            )
+            raise
+        self._audit_external_send(operation="llm_classify", payload=body, result="sent")
         try:
             text = data["choices"][0]["message"]["content"]
         except (KeyError, IndexError, TypeError) as e:
@@ -362,7 +481,13 @@ class AnthropicProvider(LLMProvider):
         # surface auth errors if the key is invalid.
         return True, "ok"
 
-    def classify(self, system: str, user: str, json_mode: bool = True) -> LLMResponse:
+    def classify(
+        self,
+        system: str,
+        user: str,
+        json_mode: bool = True,
+        think: Optional[bool] = None,  # noqa: ARG002 — accepted for interface compat; Anthropic extended thinking is configured separately
+    ) -> LLMResponse:
         if not self.api_key:
             raise LLMError("Anthropic provider requires ANTHROPIC_API_KEY env or --llm-api-key")
         sys_prompt = system
@@ -379,9 +504,20 @@ class AnthropicProvider(LLMProvider):
             "X-API-Key": self.api_key,
             "anthropic-version": self.API_VERSION,
         }
-        data = _http_post_json(
-            f"{self.endpoint}/v1/messages", body, headers=headers, timeout=self.timeout
-        )
+        self._require_external_send_allowed(operation="llm_classify", payload=body)
+        try:
+            data = _http_post_json(
+                f"{self.endpoint}/v1/messages", body, headers=headers, timeout=self.timeout
+            )
+        except LLMError as exc:
+            self._audit_external_send(
+                operation="llm_classify",
+                payload=body,
+                result="error",
+                error=str(exc),
+            )
+            raise
+        self._audit_external_send(operation="llm_classify", payload=body, result="sent")
         try:
             text = "".join(
                 b.get("text", "") for b in data.get("content", []) or [] if b.get("type") == "text"

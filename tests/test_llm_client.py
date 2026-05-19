@@ -20,6 +20,26 @@ from mempalace.llm_client import (
 )
 
 
+@pytest.fixture(autouse=True)
+def _allow_external_llm_for_provider_unit_tests(tmp_path, monkeypatch):
+    """Provider unit tests mock HTTP; grant external_llm so policy does not
+    obscure the transport-shape assertions these tests cover.
+    """
+    from mempalace.security import external_send_audit, profile_loader
+
+    profile_path = tmp_path / "profiles.yaml"
+    audit_dir = tmp_path / "audit"
+    monkeypatch.setattr(profile_loader, "PROFILE_PATH", profile_path)
+    monkeypatch.setattr(profile_loader, "PROFILE_DIR", profile_path.parent)
+    monkeypatch.setattr(external_send_audit, "AUDIT_DIR", audit_dir)
+    monkeypatch.setattr(external_send_audit, "EXTERNAL_SEND_LOG", audit_dir / "external_send.jsonl")
+    monkeypatch.setattr(external_send_audit, "POLICY_DENIAL_LOG", audit_dir / "policy_denied.jsonl")
+    monkeypatch.setenv("MEMPALACE_CLIENT_ID", "llm-test")
+    config = profile_loader.built_in_profile_config()
+    config["clients"] = [{"client_id": "llm-test", "profile": "external_enrichment", "grants": {}}]
+    profile_loader.write_profiles_atomic(config, profile_path)
+
+
 # ── factory ─────────────────────────────────────────────────────────────
 
 
@@ -445,9 +465,9 @@ def test_openai_compat_api_key_source_flag_when_explicit(monkeypatch):
     monkeypatch.setenv("OPENAI_API_KEY", "sk-from-env-irrelevant")
     p = OpenAICompatProvider(model="x", endpoint="http://h", api_key="sk-from-flag")
     assert p.api_key == "sk-from-flag"
-    assert (
-        p.api_key_source == "flag"
-    ), f"Explicit api_key arg must produce api_key_source='flag'; got {p.api_key_source!r}"
+    assert p.api_key_source == "flag", (
+        f"Explicit api_key arg must produce api_key_source='flag'; got {p.api_key_source!r}"
+    )
 
 
 def test_openai_compat_api_key_source_env_when_fallback(monkeypatch):
@@ -458,9 +478,9 @@ def test_openai_compat_api_key_source_env_when_fallback(monkeypatch):
     monkeypatch.setenv("OPENAI_API_KEY", "sk-from-env")
     p = OpenAICompatProvider(model="x", endpoint="http://h")
     assert p.api_key == "sk-from-env"
-    assert (
-        p.api_key_source == "env"
-    ), f"Env-fallback api_key must produce api_key_source='env'; got {p.api_key_source!r}"
+    assert p.api_key_source == "env", (
+        f"Env-fallback api_key must produce api_key_source='env'; got {p.api_key_source!r}"
+    )
 
 
 def test_anthropic_api_key_source_tracking(monkeypatch):
@@ -468,14 +488,14 @@ def test_anthropic_api_key_source_tracking(monkeypatch):
     passed explicitly, 'env' when resolved from ANTHROPIC_API_KEY env."""
     monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-env")
     p_flag = AnthropicProvider(model="claude-haiku", api_key="sk-ant-flag")
-    assert (
-        p_flag.api_key_source == "flag"
-    ), f"Explicit api_key must produce 'flag'; got {p_flag.api_key_source!r}"
+    assert p_flag.api_key_source == "flag", (
+        f"Explicit api_key must produce 'flag'; got {p_flag.api_key_source!r}"
+    )
     p_env = AnthropicProvider(model="claude-haiku")
     assert p_env.api_key == "sk-ant-env"
-    assert (
-        p_env.api_key_source == "env"
-    ), f"Env-fallback must produce 'env'; got {p_env.api_key_source!r}"
+    assert p_env.api_key_source == "env", (
+        f"Env-fallback must produce 'env'; got {p_env.api_key_source!r}"
+    )
 
 
 def test_ollama_api_key_source_is_none():

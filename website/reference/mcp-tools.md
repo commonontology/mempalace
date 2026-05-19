@@ -1,6 +1,12 @@
 # MCP Tools Reference
 
-Detailed parameter schemas for all 29 MCP tools.
+Detailed parameter schemas for the registered MCP tools. The visible and callable
+tool set depends on the resolved capability profile; unknown clients use
+`default_readonly`.
+
+Denied calls return JSON-RPC error `capability_denied` before the tool handler
+runs. Profile files live at `~/.mempalace/security/profiles.yaml`; external-send
+audit logs live at `~/.mempalace/audit/external_send.jsonl`.
 
 ## Palace — Read Tools
 
@@ -111,6 +117,20 @@ Delete a drawer by ID. Irreversible.
 | `drawer_id` | string | **Yes** | ID of the drawer to delete |
 
 **Returns:** `{ success, drawer_id }`
+
+---
+
+### `mempalace_sync`
+
+Prune drawers whose source files are gitignored, deleted, or moved. Returns a dry-run report by default; pass `apply=true` to commit deletions.
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `project_dir` | string | No | Project root to scope the sync (auto-detected from drawer metadata if omitted) |
+| `wing` | string | No | Limit to one wing |
+| `apply` | boolean | No | Actually delete drawers; default is dry-run preview |
+
+**Returns:** `{ scanned, kept, gitignored, missing, no_source, out_of_scope, removed_drawers, removed_closets, dry_run, by_source }`
 
 ---
 
@@ -379,3 +399,15 @@ Force a reconnect to the palace database. Use this after external scripts or CLI
 **Parameters:** None
 
 **Returns:** `{ success, message, drawers, vector_disabled[, vector_disabled_reason] }` (on no-palace: `{ success: false, message, drawers, vector_disabled }`; on exception: `{ success: false, error }`)
+
+---
+
+### `mempalace_reload_profiles`
+
+Validate and report the currently resolved capability profile. This is read-safe:
+it does not grant authority and it does not accept an alternate profile-file path
+from MCP.
+
+**Parameters:** None
+
+**Returns:** `{ success, client_id, profile, known_client, capabilities }`
