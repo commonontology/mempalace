@@ -141,9 +141,11 @@ Usage and tool reference:
 
 ## MCP server
 
-29 MCP tools cover palace reads/writes, knowledge-graph operations,
-cross-wing navigation, drawer management, and agent diaries. Installation
-and the full tool list:
+MCP tools cover palace reads/writes, knowledge-graph operations,
+cross-wing navigation, drawer management, and agent diaries. They are
+capability-scoped: unknown clients default to read-only, and write,
+mutation, network, external-LLM, and destructive authority must be granted
+to named local profiles. Installation and the full tool list:
 [mempalaceofficial.com/reference/mcp-tools](https://mempalaceofficial.com/reference/mcp-tools.html).
 
 ## Agents

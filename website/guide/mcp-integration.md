@@ -1,6 +1,6 @@
 # MCP Integration
 
-MemPalace provides 29 tools through the [Model Context Protocol (MCP)](https://modelcontextprotocol.io/), giving any MCP-compatible AI full read/write access to your palace.
+MemPalace provides a profile-scoped toolset through the [Model Context Protocol (MCP)](https://modelcontextprotocol.io/). MCP clients can read private memory; write, mutation, network, external-LLM, and destructive capabilities are disabled by default until you grant them to a named local client profile.
 
 ## Setup
 
@@ -11,6 +11,9 @@ MemPalace includes a setup helper that prints the exact configuration commands f
 ```bash
 mempalace mcp
 ```
+
+The helper prints a privacy warning before the setup command. Read it before
+connecting a new MCP host.
 
 ### Manual Connection
 
@@ -24,11 +27,41 @@ claude mcp add mempalace -- python -m mempalace.mcp_server
 claude mcp add mempalace -- python -m mempalace.mcp_server --palace /path/to/palace
 ```
 
-Now your AI has all 29 tools available. Ask it anything:
+Unknown clients start on `default_readonly`, so they can search and inspect
+memory but cannot write, mutate KG/tunnels/settings, call network lookup paths,
+or delete drawers. Ask it anything:
 
 > *"What did we decide about auth last month?"*
 
 Claude calls `mempalace_search` automatically, gets verbatim results, and answers you.
+
+## Capability Profiles
+
+Profiles live at `~/.mempalace/security/profiles.yaml`. The built-in profiles are:
+
+| Profile | Purpose |
+|---|---|
+| `default_readonly` | Read-only, local-only fallback for unknown clients |
+| `local_curator` | Read/write local curation; no mutation, network, or destructive authority |
+| `network_research` | Local curation plus Wikipedia lookup audit logging |
+| `external_enrichment` | Local curation plus external LLM audit logging |
+| `maintenance_admin` | Local maintenance profile; destructive actions still require an expiring grant |
+
+Grant and revoke from a trusted shell, not through MCP:
+
+```bash
+mempalace profile grant --client claude-code-local --profile local_curator --capability write --reason "trusted local curation"
+mempalace profile revoke --client claude-code-local --capability write
+mempalace profile list
+```
+
+Destructive grants require all three approval fields:
+
+```bash
+mempalace profile grant --client maintenance-local --profile maintenance_admin --capability destructive --expires 2026-05-27 --reason "one-week cleanup" --approved-by Stu
+```
+
+Denied MCP calls return `capability_denied` before the tool handler runs. External sends are audited at `~/.mempalace/audit/external_send.jsonl` with payload hashes and byte counts, not verbatim content.
 
 ## Compatible Tools
 
@@ -122,5 +155,6 @@ This protocol is what turns storage into memory — the AI knows to verify befor
 | `mempalace_hook_settings` | Get or set hook behavior |
 | `mempalace_memories_filed_away` | Check whether the last checkpoint was saved |
 | `mempalace_reconnect` | Force reconnect to the database |
+| `mempalace_reload_profiles` | Validate and report the resolved capability profile |
 
 For detailed schemas and parameters, see [MCP Tools Reference](/reference/mcp-tools).

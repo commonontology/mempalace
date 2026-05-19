@@ -23,6 +23,9 @@ import urllib.parse
 from pathlib import Path
 from typing import Optional
 
+from .security.external_send_audit import audit_external_send, audit_policy_denial
+from .security.profile_loader import ProfileValidationError, load_profile_store
+
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Common English words that could be confused with names
@@ -583,9 +586,62 @@ class EntityRegistry:
                 "note": "network lookup disabled — pass allow_network=True to query Wikipedia",
             }
 
+        try:
+            resolved = load_profile_store().resolve()
+        except ProfileValidationError as exc:
+            audit_policy_denial(
+                client_id="unknown",
+                profile="unresolved",
+                tool="wikipedia_lookup",
+                required_capability="network_lookup",
+                reason=f"profile validation failed: {exc}",
+            )
+            return {
+                "inferred_type": "unknown",
+                "confidence": 0.0,
+                "wiki_summary": None,
+                "wiki_title": None,
+                "word": word,
+                "confirmed": False,
+                "error": "capability_denied",
+                "required_capability": "network_lookup",
+                "note": "network lookup denied by capability profile",
+            }
+        if not resolved.allows("network_lookup"):
+            audit_policy_denial(
+                client_id=resolved.client_id,
+                profile=resolved.profile_name,
+                tool="wikipedia_lookup",
+                required_capability="network_lookup",
+                reason="profile does not grant network_lookup",
+            )
+            return {
+                "inferred_type": "unknown",
+                "confidence": 0.0,
+                "wiki_summary": None,
+                "wiki_title": None,
+                "word": word,
+                "confirmed": False,
+                "error": "capability_denied",
+                "required_capability": "network_lookup",
+                "profile": resolved.profile_name,
+                "note": "network lookup denied by capability profile",
+            }
+
         # Network path — ensure wiki_cache key exists before writing
         cache = self._data.setdefault("wiki_cache", {})
         result = _wikipedia_lookup(word)
+        audit_external_send(
+            client_id=resolved.client_id,
+            profile=resolved.profile_name,
+            operation="wikipedia_lookup",
+            destination_kind="network_lookup",
+            destination_host="en.wikipedia.org",
+            provider="wikipedia",
+            consent_source="allow_network",
+            payload=word,
+            result="sent",
+        )
         result.setdefault("word", word)
         result.setdefault("confirmed", auto_confirm)
 

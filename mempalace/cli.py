@@ -36,6 +36,8 @@ from pathlib import Path
 from .config import MempalaceConfig
 from .corpus_origin import detect_origin_heuristic, detect_origin_llm
 from .llm_client import LLMError, get_provider
+from .profile_commands import add_profile_subcommands, cmd_profile, install_warning_text
+from .security.external_send_audit import audit_external_send, host_from_url
 from .version import __version__
 
 
@@ -290,6 +292,13 @@ def cmd_init(args):
                     # --accept-external-llm bypasses for CI / non-interactive.
                     api_key_source = getattr(candidate, "api_key_source", None)
                     accept_flag = getattr(args, "accept_external_llm", False)
+                    consent_source = (
+                        "explicit_flag"
+                        if accept_flag
+                        else "explicit_api_key"
+                        if api_key_source == "flag"
+                        else "configured_external_endpoint"
+                    )
                     if api_key_source == "env" and not accept_flag:
                         try:
                             answer = (
@@ -304,12 +313,27 @@ def cmd_init(args):
                         except EOFError:
                             answer = ""
                         if answer != "y":
+                            audit_external_send(
+                                operation="llm_init",
+                                destination_kind="external_llm",
+                                destination_host=host_from_url(
+                                    getattr(candidate, "endpoint", None)
+                                ),
+                                provider=getattr(candidate, "name", provider_name),
+                                consent_source="declined_env_prompt",
+                                payload=None,
+                                result="denied",
+                            )
                             print(
                                 "  Declined — falling back to heuristics-only. "
                                 "Pass --llm-api-key explicitly or "
                                 "--accept-external-llm to skip this prompt."
                             )
                             llm_provider = None
+                        else:
+                            consent_source = "interactive_prompt"
+                    if llm_provider is not None:
+                        candidate.external_send_consent_source = consent_source
             else:
                 print(
                     f"  No LLM provider reachable ({msg}). "
@@ -979,7 +1003,8 @@ def cmd_mcp(args):
     else:
         server_cmd = base_server_cmd
 
-    print("MemPalace MCP quick setup:")
+    print(install_warning_text().strip())
+    print("\nMemPalace MCP quick setup:")
     print(f"  claude mcp add mempalace -- {server_cmd}")
     print("\nRun the server directly:")
     print(f"  {server_cmd}")
@@ -1346,6 +1371,8 @@ def main():
         help="Actually delete drawers (overrides --dry-run; requires --wing or a project root)",
     )
 
+    add_profile_subcommands(sub)
+
     # search
     p_search = sub.add_parser("search", help="Find anything, exact words")
     p_search.add_argument("query", help="What to search for")
@@ -1546,6 +1573,10 @@ def main():
             return
         args.name = name
         cmd_instructions(args)
+        return
+
+    if args.command == "profile":
+        cmd_profile(args)
         return
 
     dispatch = {

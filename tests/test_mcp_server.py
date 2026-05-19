@@ -534,8 +534,10 @@ class TestHandleRequest:
         names = {t["name"] for t in tools}
         assert "mempalace_status" in names
         assert "mempalace_search" in names
-        assert "mempalace_add_drawer" in names
-        assert "mempalace_kg_add" in names
+        # Unknown clients resolve to default_readonly, so write and mutation
+        # tools are registered but not listed for this profile.
+        assert "mempalace_add_drawer" not in names
+        assert "mempalace_kg_add" not in names
 
     def test_null_arguments_does_not_hang(self, monkeypatch, config, palace_path, seeded_kg):
         """Sending arguments: null should return a result, not hang (#394)."""
@@ -2822,20 +2824,18 @@ class TestUnknownParamName:
         """
         from mempalace import mcp_server
 
-        def stub(agent_name, entry, topic="general"):
-            return {"ok": True, "agent": agent_name}
+        def stub():
+            return {"ok": True}
 
-        monkeypatch.setitem(mcp_server.TOOLS["mempalace_diary_write"], "handler", stub)
+        monkeypatch.setitem(mcp_server.TOOLS["mempalace_status"], "handler", stub)
 
         resp = mcp_server.handle_request(
             {
                 "method": "tools/call",
                 "id": 9,
                 "params": {
-                    "name": "mempalace_diary_write",
+                    "name": "mempalace_status",
                     "arguments": {
-                        "agent_name": "x",
-                        "entry": "y",
                         "wait_for_previous": True,
                     },
                 },

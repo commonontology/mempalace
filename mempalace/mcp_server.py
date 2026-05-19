@@ -84,6 +84,12 @@ from .palace_graph import (  # noqa: E402
 )
 
 from .knowledge_graph import KnowledgeGraph, DEFAULT_KG_PATH  # noqa: E402
+from .security.policy_check import (  # noqa: E402
+    allowed_tools as _policy_allowed_tools,
+    check_tool_call as _policy_check_tool_call,
+    mcp_error as _policy_mcp_error,
+)
+from .security.profile_loader import ProfileValidationError, load_profile_store  # noqa: E402
 
 
 def _init_logging() -> None:
@@ -372,6 +378,7 @@ try:
 except (OSError, NotImplementedError):
     pass
 _WAL_FILE = _WAL_DIR / "write_log.jsonl"
+_CURRENT_POLICY_DECISION = None
 # Atomically create WAL file with restricted permissions (no TOCTOU race).
 # os.open with O_CREAT|O_WRONLY and mode 0o600 creates the file if absent
 # or opens it if present, both in a single syscall.
@@ -402,6 +409,13 @@ def _wal_log(operation: str, params: dict, result: dict = None):
         "params": safe_params,
         "result": result,
     }
+    if _CURRENT_POLICY_DECISION is not None:
+        entry["policy"] = {
+            "client_id": _CURRENT_POLICY_DECISION.client_id,
+            "profile": _CURRENT_POLICY_DECISION.profile,
+            "required_capability": _CURRENT_POLICY_DECISION.required_capability,
+            "grant_id": _CURRENT_POLICY_DECISION.grant_id,
+        }
     try:
         fd = os.open(str(_WAL_FILE), os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
         with os.fdopen(fd, "a", encoding="utf-8") as f:
@@ -1819,6 +1833,26 @@ def tool_reconnect():
         return {"success": False, "error": str(e)}
 
 
+def tool_reload_profiles():
+    """Validate and report the currently resolved capability profile."""
+    try:
+        store = load_profile_store()
+        resolved = store.resolve()
+    except ProfileValidationError as e:
+        return {
+            "success": False,
+            "error": "profile_validation_failed",
+            "message": str(e),
+        }
+    return {
+        "success": True,
+        "client_id": resolved.client_id,
+        "profile": resolved.profile_name,
+        "known_client": resolved.known_client,
+        "capabilities": dict(resolved.capabilities),
+    }
+
+
 # ==================== MCP PROTOCOL ====================
 
 TOOLS = {
@@ -2275,6 +2309,14 @@ TOOLS = {
         },
         "handler": tool_reconnect,
     },
+    "mempalace_reload_profiles": {
+        "description": "Reload and validate local capability profiles. Does not grant authority.",
+        "input_schema": {
+            "type": "object",
+            "properties": {},
+        },
+        "handler": tool_reload_profiles,
+    },
 }
 
 
@@ -2296,6 +2338,7 @@ def _internal_tool_error(req_id, tool_name: str) -> dict:
 
 
 def handle_request(request):
+    global _CURRENT_POLICY_DECISION
     if not isinstance(request, dict):
         return {
             "jsonrpc": "2.0",
@@ -2328,6 +2371,7 @@ def handle_request(request):
         # Notifications (no id) never get a response per JSON-RPC spec
         return None
     elif method == "tools/list":
+        visible_tool_names = set(_policy_allowed_tools(TOOLS.keys()))
         return {
             "jsonrpc": "2.0",
             "id": req_id,
@@ -2335,6 +2379,7 @@ def handle_request(request):
                 "tools": [
                     {"name": n, "description": t["description"], "inputSchema": t["input_schema"]}
                     for n, t in TOOLS.items()
+                    if n in visible_tool_names
                 ]
             },
         }
@@ -2411,6 +2456,23 @@ def handle_request(request):
                     "error": {"code": -32602, "message": f"Invalid value for parameter '{key}'"},
                 }
         tool_args.pop("wait_for_previous", None)
+        required = TOOLS[tool_name]["input_schema"].get("required", [])
+        missing = [name for name in required if name not in tool_args]
+        if missing:
+            quoted = ", ".join(f"'{name}'" for name in missing)
+            word = "parameter" if len(missing) == 1 else "parameters"
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {
+                    "code": -32602,
+                    "message": f"Missing required {word} {quoted} for tool {tool_name}",
+                },
+            }
+        policy_decision = _policy_check_tool_call(tool_name)
+        if not policy_decision.allowed:
+            return _policy_mcp_error(policy_decision, req_id)
+        _CURRENT_POLICY_DECISION = policy_decision
         try:
             result = TOOLS[tool_name]["handler"](**tool_args)
             return {
@@ -2452,6 +2514,8 @@ def handle_request(request):
             return _internal_tool_error(req_id, tool_name)
         except Exception:
             return _internal_tool_error(req_id, tool_name)
+        finally:
+            _CURRENT_POLICY_DECISION = None
 
     # Notifications (missing id) must never get a response
     if req_id is None:

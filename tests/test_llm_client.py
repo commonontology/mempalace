@@ -20,6 +20,26 @@ from mempalace.llm_client import (
 )
 
 
+@pytest.fixture(autouse=True)
+def _allow_external_llm_for_provider_unit_tests(tmp_path, monkeypatch):
+    """Provider unit tests mock HTTP; grant external_llm so policy does not
+    obscure the transport-shape assertions these tests cover.
+    """
+    from mempalace.security import external_send_audit, profile_loader
+
+    profile_path = tmp_path / "profiles.yaml"
+    audit_dir = tmp_path / "audit"
+    monkeypatch.setattr(profile_loader, "PROFILE_PATH", profile_path)
+    monkeypatch.setattr(profile_loader, "PROFILE_DIR", profile_path.parent)
+    monkeypatch.setattr(external_send_audit, "AUDIT_DIR", audit_dir)
+    monkeypatch.setattr(external_send_audit, "EXTERNAL_SEND_LOG", audit_dir / "external_send.jsonl")
+    monkeypatch.setattr(external_send_audit, "POLICY_DENIAL_LOG", audit_dir / "policy_denied.jsonl")
+    monkeypatch.setenv("MEMPALACE_CLIENT_ID", "llm-test")
+    config = profile_loader.built_in_profile_config()
+    config["clients"] = [{"client_id": "llm-test", "profile": "external_enrichment", "grants": {}}]
+    profile_loader.write_profiles_atomic(config, profile_path)
+
+
 # ── factory ─────────────────────────────────────────────────────────────
 
 

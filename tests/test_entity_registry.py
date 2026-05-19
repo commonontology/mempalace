@@ -19,6 +19,20 @@ _MOCK_SAOIRSE_PERSON = {
 }
 
 
+@pytest.fixture
+def network_profile(tmp_path, monkeypatch):
+    from mempalace.security import profile_loader
+
+    path = tmp_path / "profiles.yaml"
+    monkeypatch.setattr(profile_loader, "PROFILE_PATH", path)
+    monkeypatch.setattr(profile_loader, "PROFILE_DIR", path.parent)
+    monkeypatch.setenv("MEMPALACE_CLIENT_ID", "researcher")
+    config = profile_loader.built_in_profile_config()
+    config["clients"] = [{"client_id": "researcher", "profile": "network_research", "grants": {}}]
+    profile_loader.write_profiles_atomic(config, path)
+    return path
+
+
 # ── COMMON_ENGLISH_WORDS ────────────────────────────────────────────────
 
 
@@ -333,7 +347,7 @@ def test_research_local_only_by_default(tmp_path):
     assert "network lookup disabled" in result.get("note", "")
 
 
-def test_research_with_allow_network(tmp_path):
+def test_research_with_allow_network(tmp_path, network_profile):
     """research(allow_network=True) calls Wikipedia and caches result."""
     registry = EntityRegistry.load(config_dir=tmp_path)
     registry.seed(mode="personal", people=[], projects=[])
@@ -346,7 +360,7 @@ def test_research_with_allow_network(tmp_path):
     assert result["inferred_type"] == "person"
 
 
-def test_research_caches_result(tmp_path):
+def test_research_caches_result(tmp_path, network_profile):
     """Once cached via allow_network, subsequent calls use cache without network."""
     registry = EntityRegistry.load(config_dir=tmp_path)
     registry.seed(mode="personal", people=[], projects=[])
